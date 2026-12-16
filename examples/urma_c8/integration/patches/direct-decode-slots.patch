@@ -1,0 +1,88 @@
+--- a/vllm_ascend/attention/sfa_kv_offload.py
++++ b/vllm_ascend/attention/sfa_kv_offload.py
+@@ -238,6 +238,9 @@
+     @staticmethod
+     def _resident_views(manager, layer_name: str, rows: int, kv_rows: int | None = None):
+         layer_id = manager._get_offload_layer_id(layer_name)
++        direct = getattr(getattr(manager, "echo_decode", None), "direct", None)
++        if direct is not None:
++            return direct.resident_views(layer_id, rows, kv_rows)
+         buffer_k = manager.topk_buffers_k[layer_id]
+         buffer_v = manager.topk_buffers_v[layer_id]
+         pages_per_row = manager.topk_buffer_size // manager.block_size
+@@ -401,6 +404,10 @@
+         attn_metadata: M,
+     ):
+         if self._is_decode_only(attn_metadata):
++            manager = get_sparse_kv_offload_manager()
++            direct = getattr(getattr(manager, "echo_decode", None), "direct", None)
++            if direct is not None:
++                return direct.produce(self, kv_no_split, cos, sin, slots, attn_metadata)
+             k_nope, k_pe = self._compute_kv_only(kv_no_split, cos, sin)
+             manager = get_sparse_kv_offload_manager()
+             layer_name = self._offload_layer_name()
+--- a/vllm_ascend/distributed/kv_transfer/sparse_kv_offload/sparse_kv_offload_manager.py
++++ b/vllm_ascend/distributed/kv_transfer/sparse_kv_offload/sparse_kv_offload_manager.py
+@@ -1,4 +1,5 @@
+ import contextlib
++import os
+ import typing
+ from dataclasses import dataclass
+ from zlib import adler32
+@@ -160,23 +161,35 @@
+     sparse_kv_offload_config: SparseKVOffloadConfig,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     topk_buffer_size = sparse_kv_offload_config.topk_buffer_size
++    if os.environ.get("KV_DIRECT_DECODE_SLOTS") == "1":
++        topk_buffer_size += vllm_config.cache_config.block_size
+     num_kv_heads = 1  # sparse kv offload only support sfa(mla) now.
+     k_dim = vllm_config.model_config.hf_text_config.kv_lora_rank
+     v_dim = vllm_config.model_config.hf_text_config.qk_rope_head_dim
+     max_num_topk_rows = get_kv_offload_topk_buffer_rows(vllm_config, sparse_kv_offload_config)
+-    topk_buffer_k_size_bytes = max_num_topk_rows * topk_buffer_size * num_kv_heads * k_dim * torch.bfloat16.itemsize
+-    topk_buffer_v_size_bytes = max_num_topk_rows * topk_buffer_size * num_kv_heads * v_dim * torch.bfloat16.itemsize
++    resident_rows = max_num_topk_rows * topk_buffer_size
++    # One shared output bank per layer. Native RMSNorm/RoPE write contiguous
++    # packed query rows; all request block tables can address the same bank.
++    bank_rows = 0
++    if os.environ.get("KV_DIRECT_DECODE_SLOTS") == "1":
++        width = 1 + getattr(vllm_config.speculative_config, "num_speculative_tokens", 0)
++        page = vllm_config.cache_config.block_size
++        bank_rows = cdiv(max_num_topk_rows * width, page) * page
++    topk_buffer_k_size_bytes = (resident_rows + bank_rows) * num_kv_heads * k_dim * torch.bfloat16.itemsize
++    topk_buffer_v_size_bytes = (resident_rows + bank_rows) * num_kv_heads * v_dim * torch.bfloat16.itemsize
+     # NOTE make sure to allocate k+v together and split them after allocate.
+     # Refer to the comment in empty_aligned_int8_cpu_tensors for reason.
+     topk_buffer_raw = torch.empty([topk_buffer_k_size_bytes + topk_buffer_v_size_bytes], dtype=torch.int8, device="npu")
+     topk_buffer_k = (
+         topk_buffer_raw[:topk_buffer_k_size_bytes]
+         .view(torch.bfloat16)
++        [:resident_rows * num_kv_heads * k_dim]
+         .view([max_num_topk_rows, topk_buffer_size, num_kv_heads, k_dim])
+     )
+     topk_buffer_v = (
+         topk_buffer_raw[topk_buffer_k_size_bytes : topk_buffer_k_size_bytes + topk_buffer_v_size_bytes]
+         .view(torch.bfloat16)
++        [:resident_rows * num_kv_heads * v_dim]
+         .view([max_num_topk_rows, topk_buffer_size, num_kv_heads, v_dim])
+     )
+     return (topk_buffer_k, topk_buffer_v)
+@@ -194,7 +207,7 @@
+     buffers = [
+         allocate_kv_offload_topk_buffer_pair(vllm_config, sparse_kv_offload_config) for _ in range(num_offload_layers)
+     ]
+-    buffer_bytes = sum(tensor.numel() * tensor.element_size() for buffer_pair in buffers for tensor in buffer_pair)
++    buffer_bytes = sum(k.untyped_storage().nbytes() for k, _ in buffers)
+     logger.info_once(
+         "Sparse KV offload reserved %.2f GiB of KV offload topk buffers across %d layers for profile run.",
+         buffer_bytes / (1 << 30),
+@@ -1444,6 +1457,9 @@
+         self.d2h_lengths_npu[token_count : 2 * token_count].masked_fill_(~valid, 0)
+         self.d2h_size_npu.fill_(2 * token_count)
+
++        self._submit_kv_writeback(device)
++
++    def _submit_kv_writeback(self, device):
+         result = offload.sparse_copy(
+             self.d2h_src_ptrs_npu,
+             self.d2h_dst_ptrs_npu,

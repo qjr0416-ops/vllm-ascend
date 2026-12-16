@@ -1,0 +1,14 @@
+--- a/vllm_ascend/ops/fused_moe/prepare_finalize.py
++++ b/vllm_ascend/ops/fused_moe/prepare_finalize.py
+@@ -569,6 +569,10 @@
+             hidden_states = hidden_states[: self.num_tokens_pcp]
+
+         if self.moe_config.dp_size > 1:
+-            hidden_states = get_dp_group().reduce_scatter(hidden_states, 0)
++            group = get_dp_group()
++            reduced = hidden_states.contiguous().clone()
++            dist.all_reduce(reduced, group=group.device_group)
++            rows = reduced.shape[0] // group.world_size
++            hidden_states = reduced.narrow(0, group.rank_in_group * rows, rows)
+             hidden_states = hidden_states[: self.num_tokens]
+         return hidden_states
