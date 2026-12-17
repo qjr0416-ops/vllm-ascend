@@ -1,11 +1,10 @@
-# A5 HiSparse URMA C8 and MegaMoE
+# A5 URMA C8 四卡实验
 
-This branch extends vLLM-Ascend v0.34.0rc1 (f76408c) with the adapter from npu_cpu_load commit 6f4c0ba. The three framework changes in integration/patches/ascend034-recent.patch are already applied. **Do not apply that patch again.** The separate vLLM 0.34.0 core still needs integration/patches/vllm034-hot-admission.patch.
+基线 4ebf2a7f，使用 Dockerfile.a5 和 requirements.txt 的环境，给 vLLM v0.35.0 应用 integration/patches/vllm035-hot-admission.patch。框架改动已集成。运行 bash vendor/echo/build.sh 和 bash native/build_urma034.sh。
 
-Build this branch for Ascend 950 and install it alongside the patched core. From this directory build the Echo, URMA and quantized SFA libraries as described below. The launcher expects the A5 environment with external model weights, token data, ordered QLI, dispatcher and resolver. Set TEST_DIR to the benchmark asset directory containing env.sh and URMA_RUNTIME_ROOT to the parent of runtime, ordered and resolver034. The runtime directory must contain the installed framework from this branch and the patched core.
+[有序 QLI V2](https://gitcode.com/sparse/ops-transformer/tree/wzj_qli_v2_order) 使用 e1f34b63，按[构建说明](https://gitcode.com/pengshihao/kv-union-test/blob/main/docs/ordered_qli.md)安装。KV_ORDERED_QLI_ROOT 指向安装目录。TEST_DIR 默认 ~/bench，需要 model、bf-s2 的 dispatcher 和 vendor，以及 data 下的 prompt_swe_200k.npy 和 swe_suffixes_32x16.npy。
 
-Under a two-card allocation run `bash c8-sweep.sh 1 2 4 8`, followed by `python3 experiments/compare_c8.py c8-b1 c8-b2 c8-b4 c8-b8`. The launcher opts into RecentDecodeWorker by adding this directory to PYTHONPATH. See the final section for the 125K configuration.
-
+四卡租约内运行 bash c8-sweep.sh 1 2 4 8，然后运行 python3 experiments/compare_c8.py c8-b1 c8-b2 c8-b4 c8-b8。DP4 EP4 TP1 MTP3。127984 个共享 token 加 16 个独立 token。KV_C8_125K 是旧开关名。默认 78 层，截断保留 2+4n 层。下文仅为旧版历史记录。
 # vLLM-Ascend 0.34 两卡 URMA tail 预取
 
 此目录基于 pengshihao/kv-decode 的 feat/direct-decode-slots-ascend034（e418229），集成当前仓库的 Host gather 和有序 URMA 写协议。设备侧 Echo 负责 KV 管理。leader 直接搬运本层历史 miss。三个 tail 由 CPU 聚合 BF16 KV，通过 halMemcpyBatch 先写 staging 再写 ready，图内 scatter 检查 ready 并写入每层 hot cache。
@@ -64,3 +63,4 @@ python3 experiments/compare_c8.py c8-b1 c8-b2 c8-b4 c8-b8
 ~~~
 
 测试先等两 rank 均满批，预热 5 步，计时 60 步，再独立采集 3 步。只有实际运行 MegaMoE、C8 并开启 HiSparse 才会计时。compare_c8.py 验证设备回放事件、数据库和就绪记录。tests/check_c8_sfa.py 在加载同一环境并获得单卡租约后可核对 BF16 参考结果。
+
