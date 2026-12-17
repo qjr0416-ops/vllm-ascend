@@ -54,7 +54,7 @@
      hot_manager = HiSparseHotManager.config(
 -        blocks_per_request=cdiv(config.device_buffer_size, gpu_block_size)
 +        blocks_per_request=cdiv(config.device_buffer_size, gpu_block_size),
-+        reserve_on_admission=config.reserve_hot_on_admission,
++        reserve_on_admission=vllm_config.attention_config.hisparse_config.reserve_hot_on_admission,
      )
      layer_configs: dict[str, KVCacheLayerConfig] = {}
      for name, spec in source_specs.items():
