@@ -44,9 +44,11 @@ def summarize(d):
                  and "Physic Stream Id" in x.get("args",{})]
         mega = sum("megamoe" in name for name in names)
         sfa = sum("kvquantsparseflashattention" in name for name in names)
-        # All target + 3 draft calls per replay. Only the target refreshes history.
-        assert names.count("storec8")==sfa==3*(layers+3) and names.count("refreshc8")==3*layers
-        assert names.count("dynamicblockquant")==3*(layers+3) and mega==3*layers
+        drafts = t.get("drafts", 3)
+        expected_mega = 3*(layers-3+drafts)
+        expected_refresh = 0 if "drafts" in t else 3*layers
+        assert names.count("storec8")==sfa==3*(layers+drafts) and names.count("refreshc8")==expected_refresh
+        assert names.count("dynamicblockquant")==3*(layers+drafts) and mega==expected_mega
         assert mega and sfa and names.count("sparsekvscatterflagkernel")==3*tails,(mega,sfa)
         total_mega += mega
         total_sfa += sfa

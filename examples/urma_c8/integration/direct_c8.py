@@ -44,6 +44,11 @@ class DirectC8:
         self.current = self.start+128*batch
         self.limit = self.current+triton.cdiv(bank_rows,128)*128
         self.cache = torch.empty((self.limit//128,128,656),device=device,dtype=torch.float8_e4m3fn)
+        # Only the first B*capacity rows are writable by history transfers.
+        # Recent and current rows are private to the decode writer.
+        self.history = self.cache[:self.start//128]
+        self.pages = torch.arange(self.start//128, device=device, dtype=torch.int32).view(batch, -1)
+        self.key_length = torch.full((1,), self.limit, device=device, dtype=torch.int32)
         self.ends = torch.arange(1,bank_rows+1,device=device,dtype=torch.int32)
 
     def record(self,packed,m,ids):

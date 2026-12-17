@@ -49,6 +49,8 @@ class RecentHiSparseImpl(AscendHiSparseImpl):
             self.rows = LayerRows(batch, 128, bank_rows, device)
             self.direct_kv = (DirectKV(self.rows,batch,capacity) if not self.hisparse_cache.draft_layer
                               and os.getenv("KV_DIRECT_SFA") == "1" else None)
+        if self.enable_sparse_sfa_c8 and self.direct_kv is not None:
+            runtime.urma_bank = self.direct_kv
         self.previous_hot_pages = torch.full((batch, capacity // 128), -1, device=device, dtype=torch.int32)
         runtime.echo_hot_pages = self.previous_hot_pages
 
@@ -121,7 +123,8 @@ class RecentHiSparseImpl(AscendHiSparseImpl):
         if rt.is_group_leader:
             # HMA may assign a different Hot page to a live request. All layers
             # share Echo state, so a change in any member invalidates that row.
-            for member in cache.index_group_caches:
+            # Direct banks follow request generations, not HMA page assignments.
+            for member in (() if hasattr(rt, "urma_bank") else cache.index_group_caches):
                 member_rt = member.runtime
                 previous = member_rt.echo_hot_pages[:b]
                 current = member_rt.hot_block_table[:b, :previous.size(1)]
@@ -130,24 +133,32 @@ class RecentHiSparseImpl(AscendHiSparseImpl):
             positions = m.positions[:n].int()
             group.prepare(logical[:n], ids, owners, ends, positions, positions + 1, pages,
                           SimpleNamespace(block_size=block, host_blocks=host_blocks))
-        hot = rt.hot.cache
-        hot_table = rt.hot_block_table[:b]
+        bank = getattr(rt, "urma_bank", None)
+        hot = bank.history if bank is not None else rt.hot.cache
+        hot_table = bank.pages[:b] if bank is not None else rt.hot_block_table[:b]
         if rt.is_group_leader:
             group.tail_prefetch.submit(cache, plan, b, block)
             desc = history_rows(plan, b, pages, hot_table, block, host_blocks, hot.size(0))
-            self.load_history(rt, desc)
+            rt.cache_ops.hisparse_gather_compact(rt.host_cache, hot, desc.host_rows, desc.hot_rows, desc.counts)
         else:
             group.tail_prefetch.wait(rt)
         if self.direct_kv is not None:
-            self.direct_kv.update(hot,hot_table,plan)
-            idx, live = self.direct_kv.indices(group.slots,owners,hot_table,hot.size(0))
+            if bank is not None:
+                # Identical row numbering across all four banks. Compact only on leader.
+                if rt.is_group_leader:
+                    group.compact_indices, _ = bank.indices(group.slots, owners, hot_table, hot.size(0))
+                idx = group.compact_indices
+            else:
+                self.direct_kv.update(hot,hot_table,plan)
+                idx, live = self.direct_kv.indices(group.slots,owners,hot_table,hot.size(0))
             if self.enable_sparse_sfa_c8:
                 assert query.dtype==rope.dtype==torch.bfloat16
                 from integration.worker034 import evidence
                 evidence["c8"]+=1
                 evidence.update(row_bytes=hot.size(-1),kv=str(hot.dtype),query=str(query.dtype))
                 return self._c8_physical_attention(query[:n],rope[:n],self.direct_kv.cache,
-                                                   idx[:,0],indices_are_mapped=True)
+                                                   idx[:,0],indices_are_mapped=True,
+                                                   lengths=(bank.ends[n-1:n], bank.key_length))
             return self.direct_kv.attend(query[:n],rope[:n],idx,live,self.scale)
         physical = attention_rows(group.slots, owners, hot_table,
                                   plan.capacity, block, hot.size(0), plan.batch)

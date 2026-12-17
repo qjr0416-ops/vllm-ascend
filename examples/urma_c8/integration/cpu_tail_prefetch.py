@@ -15,7 +15,7 @@ OBSERVATIONS = []
 
 class Mailbox:
     def __init__(self, rt, tensors, tail, capacity):
-        host, hot = rt.host_cache, rt.hot.cache
+        host, hot = rt.host_cache, rt.urma_bank.history if hasattr(rt, 'urma_bank') else rt.hot.cache
         row, page, _, stride = _cache_layout(host, hot)
         if row not in (656,1152):
             raise ValueError("Expected C8 or BF16 KV")
@@ -95,8 +95,11 @@ class CpuTailPrefetch:
         for member in cache.index_group_caches:
             rt = member.runtime
             if rt.is_group_leader: continue
-            host,hot = rt.host_cache,rt.hot.cache
-            desc = history_rows(plan,batch,member.source_block_table[:batch],rt.hot_block_table[:batch],
+            bank = getattr(rt, "urma_bank", None)
+            host, hot = rt.host_cache, bank.history if bank is not None else rt.hot.cache
+            table = bank.pages if bank is not None else rt.hot_block_table
+            source = member.host_block_table if hasattr(member, "host_block_table") else member.source_block_table
+            desc = history_rows(plan,batch,source[:batch],table[:batch],
                                 block,host.size(0)//block,hot.size(0))
             tensors = desc.host_rows,desc.hot_rows,desc.counts
             key = id(rt)

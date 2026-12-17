@@ -56,16 +56,18 @@ root=Path(os.environ["TEST_DIR"])
 mode=os.getenv("KV_PREFETCH_MODE","legacy")
 out=Path(os.environ["EXPERIMENT_DIR"])/os.getenv("KV_RUN_DIR","profiles-"+mode)/f"rank{rank}"
 out.mkdir(parents=True, exist_ok=True)
+import sys
+drafts = 0 if "--no-mtp" in sys.argv else 3
 llm=LLM(model=str(root/"model"), worker_cls="integration.worker034.RecentDecodeWorker",
     distributed_executor_backend="external_launcher", data_parallel_size=4,
     tensor_parallel_size=1, enable_expert_parallel=True, quantization="ascend",
-    speculative_config={"method":"mtp","num_speculative_tokens":3},
+    speculative_config={"method":"mtp","num_speculative_tokens":drafts} if drafts else None,
     attention_config={"indexer_kv_dtype":"fp8","hisparse_config":{"eager_host_mirror":True,
         "device_buffer_size":8192,"reserve_hot_on_admission":True}},
     kv_transfer_config={"kv_connector":"HiSparseConnector","kv_role":"kv_both",
         "kv_connector_extra_config":{"host_pool_gib":32,"transfer_backend":"memfabric"}},
     kv_cache_memory_bytes=24<<30, max_model_len=(128512 if c8 else 200512), max_num_seqs=batch,max_num_batched_tokens=2048,block_size=128,
-    enforce_eager=False,compilation_config=dict(cudagraph_mode='FULL_DECODE_ONLY',cudagraph_capture_sizes=[batch*4]),enable_prefix_caching=True,async_scheduling=False,
+    enforce_eager=False,compilation_config=dict(cudagraph_mode='FULL_DECODE_ONLY',cudagraph_capture_sizes=[batch*(1+drafts)]),enable_prefix_caching=True,async_scheduling=False,
     additional_config={"enable_cpu_binding":False,**({"enable_fused_mc2":2} if c8 else {})},
     **({"kv_cache_dtype":"fp8","dtype":"bfloat16"} if c8 else {}),seed=0)
 engine=llm.llm_engine
@@ -117,7 +119,7 @@ torch.npu.synchronize()
 elapsed=(time.perf_counter_ns()-start)/1e6
 (out/"output.json").write_text(json.dumps({r.request_id:list(r.outputs[0].token_ids) for r in results}))
 tokens=sum(row[1] for row in samples)
-report=dict(layers=json.loads((root/"model/config.json").read_text())["num_hidden_layers"],batch=batch,pack=pack,mode=mode,rank=rank,elapsed_ms=elapsed,tokens=tokens,
+report=dict(drafts=drafts,layers=json.loads((root/"model/config.json").read_text())["num_hidden_layers"],batch=batch,pack=pack,mode=mode,rank=rank,elapsed_ms=elapsed,tokens=tokens,
             tpot_ms=elapsed*batch/tokens,steps=samples,cpus=sorted(os.sched_getaffinity(0)))
 (out/"timing.json").write_text(json.dumps(report))
 print("TIMING",rank,mode,elapsed,tokens,report["tpot_ms"],flush=True)

@@ -13,4 +13,4 @@ export KV_BF_ORDERED_SO=$TEST_DIR/bf-s2/libdispatch.so KV_BF_S2_SO=$TEST_DIR/bf-
 export TORCH_EXTENSIONS_DIR=$d/extensions TMPDIR=$d/tmp VLLM_CACHE_ROOT=$d/vllm-cache
 mkdir -p "$TORCH_EXTENSIONS_DIR" "$TMPDIR" "$VLLM_CACHE_ROOT"
 cd "$EXPERIMENT_DIR"
-exec python3 -m torch.distributed.run --standalone --nproc-per-node=4 --max-restarts=0 experiments/profile_urma034.py
+exec python3 -m torch.distributed.run --standalone --nproc-per-node=4 --max-restarts=0 experiments/profile_urma034.py "$@"
