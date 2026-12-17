@@ -63,7 +63,7 @@ llm=LLM(model=str(root/"model"), worker_cls="integration.worker034.RecentDecodeW
     attention_config={"indexer_kv_dtype":"fp8","hisparse_config":{"eager_host_mirror":True,
         "device_buffer_size":8192,"reserve_hot_on_admission":True}},
     kv_transfer_config={"kv_connector":"HiSparseConnector","kv_role":"kv_both",
-        "kv_connector_extra_config":{"host_pool_gib":80,"transfer_backend":"memfabric"}},
+        "kv_connector_extra_config":{"host_pool_gib":32,"transfer_backend":"memfabric"}},
     kv_cache_memory_bytes=24<<30, max_model_len=(128512 if c8 else 200512), max_num_seqs=batch,max_num_batched_tokens=2048,block_size=128,
     enforce_eager=False,compilation_config=dict(cudagraph_mode='FULL_DECODE_ONLY',cudagraph_capture_sizes=[batch*4]),enable_prefix_caching=True,async_scheduling=False,
     additional_config={"enable_cpu_binding":False,**({"enable_fused_mc2":2} if c8 else {})},

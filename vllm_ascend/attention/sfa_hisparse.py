@@ -791,6 +791,7 @@ class AscendHiSparseImpl(AscendSFAImpl):
         self.index_group.set_logical_topk_ready(self.index_group_index)
         outputs = []
         num_decode = metadata.num_decode_tokens
+        cache = self.hisparse_cache
         if num_decode:
             outputs.append(self._decode_physical(ql_nope, q_pe, logical, metadata))
         if metadata.num_prefills:
