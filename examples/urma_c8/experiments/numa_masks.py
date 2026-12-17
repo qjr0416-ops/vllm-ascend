@@ -17,21 +17,22 @@ def rank_masks():
     nodes = {line.split()[0]:line.split()[-1] for line in topo.splitlines()
              if line.strip().startswith("NPU") and line.split()[0][3:].isdigit()}
     allowed = os.sched_getaffinity(0)
-    result = []
-    for card in devices:
-        cores = []
-        for cpu in expand(nodes["NPU"+card]):
-            if cpu not in allowed:
+    # Allocate in rounds so a third or fourth rank on one NUMA node
+    # still gets its own physical cores for the six pipeline threads.
+    candidates = [list(expand(nodes["NPU"+card])) for card in devices]
+    groups = [[] for _ in devices]
+    order = sorted(range(len(devices)), key=lambda i: len(allowed.intersection(candidates[i])))
+    for _ in range(24):
+        for rank in order:
+            cpu = next((c for c in candidates[rank] if c in allowed), None)
+            if cpu is None:
                 continue
-            cores.append(cpu)
+            groups[rank].append(cpu)
             siblings = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
             allowed.difference_update(expand(siblings.read_text().strip()))
-            if len(cores)==24:
-                break
-        if len(cores)!=24:
-            raise RuntimeError("Insufficient NUMA-local cores")
-        result.append(",".join(map(str,cores)))
-    return ";".join(result)
+    if min(map(len, groups)) < 6:
+        raise RuntimeError(f"Need six physical cores per rank, got {list(map(len, groups))}")
+    return ";".join(",".join(map(str, cores)) for cores in groups)
 
 
 if __name__ == "__main__":
