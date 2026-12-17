@@ -47,7 +47,12 @@ class AscendV2KVBlockZeroer(KVBlockZeroer):
                 if layer_name in runner_only_attn_layers:
                     continue
                 layer_obj = static_forward_context[layer_name]
-                layer_caches[layer_name] = layer_obj.kv_cache
+                kv_cache = layer_obj.kv_cache
+                if getattr(layer_obj, "hisparse_block_stride", 1) > 1:
+                    from vllm_ascend.hisparse.binding import hisparse_indexer_transfer_views
+
+                    kv_cache = hisparse_indexer_transfer_views(kv_cache, layer_obj)
+                layer_caches[layer_name] = kv_cache
                 excluded_cache_components.update(
                     (layer_name, i) for i in getattr(layer_obj, "static_kv_cache_components", ())
                 )

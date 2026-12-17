@@ -1,0 +1,290 @@
+--- a/csrc/echo/echo_lru_decode_tiles.h
++++ b/csrc/echo/echo_lru_decode_tiles.h
+@@ -37,7 +37,7 @@
+ __simt_vf__ __aicore__ LAUNCH_BOUND(ECHO_WS_VF_THREADS) inline void CommitDecodeRow(
+     GM_ADDR htdBase, __gm__ int32_t* dth, __gm__ int32_t* lru, __gm__ int32_t* freeSlots,
+     __gm__ int32_t* avail, __gm__ int32_t* fifo, __gm__ uint8_t* fresh, __gm__ int32_t* missCount,
+-    __ubuf__ int32_t* records, uint32_t n, uint32_t capacity, uint32_t topk, uint32_t cols, bool reset, bool compact, int32_t paddingKey) {
++    __gm__ int32_t* book, __ubuf__ int32_t* records, uint32_t n, uint32_t capacity, uint32_t topk, uint32_t cols, bool reset, bool compact, int32_t paddingKey) {
+     auto* htd = reinterpret_cast<__gm__ int32_t*>(htdBase);
+     const uint32_t t = threadIdx.x;
+     const uint32_t threads = ECHO_WS_VF_THREADS;
+@@ -52,7 +52,6 @@
+     auto* outSlots = hit + 2 * n;
+     const uint32_t available = reset ? capacity : static_cast<uint32_t>(*avail);
+     const uint32_t occupied = capacity - available;
+-    const uint32_t pitch = ECHO_LRU_ROW_PITCH(capacity);
+     const bool empty = occupied == 0;
+ 
+     if (!empty) {
+@@ -108,12 +107,12 @@
+         uint32_t mask = asc_ballot(kept);
+         uint32_t preceding = __popc(mask & (throughLane >> 1));
+         if (kept) {
+-            lru[survivors + hitsBefore + preceding] = slot;
++            book[survivors + hitsBefore + preceding] = slot;
+         } else if (i < occupied) {
+             uint32_t candRank = i - hitsBefore - preceding;
+             if (candRank < evict) {
+                 victims[candRank] = slot;
+-                freeSlots[available + candRank] = slot;
++                book[occupied - evict + candRank] = slot;
+                 if (!compact) {
+                     const int32_t oldToken = dth[slot];
+                     if (oldToken > 0 && static_cast<uint32_t>(oldToken) < cols)
+@@ -121,7 +120,7 @@
+                 }
+                 if (available + candRank < anchor) dth[slot] = ECHO_WS_I32_MAX;
+             } else {
+-                lru[candRank - evict] = slot;
++                book[candRank - evict] = slot;
+             }
+         }
+         hitsBefore += __popc(mask);
+@@ -135,8 +134,7 @@
+         for (uint32_t i = t; i <= capacity; i += threads) {
+             if (i == 0 || i > admissions) dth[i] = ECHO_WS_I32_MAX;
+         }
+-        for (uint32_t i = t; i < capacity + topk; i += threads)
+-            freeSlots[i] = i < capacity ? capacity - i : 0;
++
+     }
+     // The last unique miss before this warp is rank-1. Ballots handle duplicate
+     // tokens crossing lane and warp boundaries without another global lookup.
+@@ -162,7 +160,6 @@
+                     dth[slot] = tok;
+                     outTokens[rank] = tok;
+                     outSlots[rank] = slot;
+-                    lru[survivors + totalHits + rank] = slot;
+                 }
+             }
+         }
+@@ -172,12 +169,13 @@
+         outTokens[i] = -1;
+         outSlots[i] = -1;
+     }
+-    for (uint32_t i = survivors + totalHits + admissions + t; i < pitch; i += threads)
+-        lru[i] = 0;
+     if (t == 0) {
+-        *avail = anchor;
+-        *fifo = reset ? 3 : *fifo + 2;
+-        *fresh = 0;
++        // Packed survivor/hit slots, then victims. Miss slots already have a public output.
++        book[capacity] = occupied - evict;
++        book[capacity + 1] = available;
++        book[capacity + 2] = evict;
++        book[capacity + 3] = admissions;
++        book[capacity + 4] = reset;
+         *missCount = admissions;
+     }
+ }
+@@ -224,6 +222,7 @@
+         reinterpret_cast<__gm__ int32_t*>(freeSlots) + row * (b + k),
+         reinterpret_cast<__gm__ int32_t*>(avail) + row, reinterpret_cast<__gm__ int32_t*>(fifo) + row,
+         reinterpret_cast<__gm__ uint8_t*>(fresh) + row, reinterpret_cast<__gm__ int32_t*>(count) + row,
++        reinterpret_cast<__gm__ int32_t*>(packed) + 2 * n * AscendC::GetBlockNum() + row * (b + 8),
+         ub, n, b, k, cols,
+         resetRow, compact, paddingKey);
+     auto event = pipe.FetchEventID(AscendC::HardEvent::V_MTE3);
+@@ -304,3 +303,52 @@
+         AscendC::DataCopyPad(out[j], values, cp);
+     }
+ }
++
++namespace ascend_kernel {
++// Each shard owns an aligned range of the LRU row and free stack.
++__simt_vf__ __aicore__ LAUNCH_BOUND(256) inline void FinishDecodeRow(
++    __gm__ int32_t* book, __gm__ int32_t* lru, __gm__ int32_t* freeSlots,
++    __gm__ int32_t* avail, __gm__ int32_t* fifo, __gm__ uint8_t* fresh,
++    __gm__ int32_t* slots, uint32_t capacity, uint32_t topk, uint32_t shard, uint32_t shards) {
++    const uint32_t kept = book[capacity], available = book[capacity + 1];
++    const uint32_t evict = book[capacity + 2], admitted = book[capacity + 3];
++    const bool reset = book[capacity + 4] != 0;
++    const uint32_t pitch = ECHO_LRU_ROW_PITCH(capacity);
++    const uint32_t lo = (pitch / 8 * shard / shards) * 8;
++    const uint32_t hi = shard + 1 == shards ? pitch : (pitch / 8 * (shard + 1) / shards) * 8;
++    for (uint32_t i = lo + threadIdx.x; i < hi; i += 256)
++        lru[i] = i < kept ? book[i] : (i < kept + admitted ? slots[i - kept] : 0);
++    const uint32_t width = capacity + topk;
++    const uint32_t start = (width / 8 * shard / shards) * 8;
++    const uint32_t end = shard + 1 == shards ? width : (width / 8 * (shard + 1) / shards) * 8;
++    if (reset) {
++        for (uint32_t i = start + threadIdx.x; i < end; i += 256)
++            freeSlots[i] = i < capacity ? capacity - i : 0;
++    } else {
++        const uint32_t first = start > available ? start : available;
++        for (uint32_t i = first + threadIdx.x; i < end && i < available + evict; i += 256)
++            freeSlots[i] = book[kept + i - available];
++    }
++    if (shard == 0 && threadIdx.x == 0) {
++        *avail = available + evict - admitted;
++        *fifo = reset ? 3 : *fifo + 2;
++        *fresh = 0;
++    }
++}
++}  // namespace ascend_kernel
++
++extern "C" __global__ __aicore__ void echo_lru_tiled_kernel3(
++    GM_ADDR lru, GM_ADDR freeSlots, GM_ADDR avail, GM_ADDR fifo, GM_ADDR fresh,
++    GM_ADDR slots, GM_ADDR workspace, uint32_t rows, uint32_t n, uint32_t b, uint32_t k, uint32_t shards) {
++    using namespace ascend_kernel;
++    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
++    AscendC::InitSocState();
++    const uint32_t block = AscendC::GetBlockIdx(), row = block / shards;
++    auto* book = reinterpret_cast<__gm__ int32_t*>(workspace) + rows * 2 * n + row * (b + 8);
++    asc_vf_call<FinishDecodeRow>(dim3(256), book,
++        reinterpret_cast<__gm__ int32_t*>(lru) + row * ECHO_LRU_ROW_PITCH(b),
++        reinterpret_cast<__gm__ int32_t*>(freeSlots) + row * (b + k),
++        reinterpret_cast<__gm__ int32_t*>(avail) + row, reinterpret_cast<__gm__ int32_t*>(fifo) + row,
++        reinterpret_cast<__gm__ uint8_t*>(fresh) + row, reinterpret_cast<__gm__ int32_t*>(slots) + row * n,
++        b, k, block % shards, shards);
++}
+--- a/csrc/echo/echo_lru_launch.cpp
++++ b/csrc/echo/echo_lru_launch.cpp
+@@ -50,3 +50,10 @@
+   echo_lru_init_kernel<<<blockNum, ascend_kernel::ECHO_WS_INIT_UB_BYTES, stream>>>(
+       htd, dth, lru, freeSlots, avail, fifo, fresh, initMask, tiling);
+ }
++
++void launch_echo_bookkeeping(GM_ADDR lru, GM_ADDR freeSlots, GM_ADDR avail, GM_ADDR fifo, GM_ADDR fresh,
++                             GM_ADDR slots, GM_ADDR workspace, uint32_t rows, uint32_t n, uint32_t b,
++                             uint32_t k, uint32_t shards, void* stream) {
++    echo_lru_tiled_kernel3<<<rows * shards, 0, stream>>>(
++        lru, freeSlots, avail, fifo, fresh, slots, workspace, rows, n, b, k, shards);
++}
+--- a/csrc/echo/echo_lru_launch.h
++++ b/csrc/echo/echo_lru_launch.h
+@@ -107,6 +107,10 @@
+                      uint32_t B, uint32_t topkDim, uint32_t specPositions,
+                      uint32_t cols, bool compact, uint32_t shards, uint32_t requests, uint32_t blockNum, bool fromQli, void* stream);
+ 
++void launch_echo_bookkeeping(GM_ADDR lru, GM_ADDR freeSlots, GM_ADDR avail, GM_ADDR fifo, GM_ADDR fresh,
++                             GM_ADDR slots, GM_ADDR workspace, uint32_t rows, uint32_t n, uint32_t b,
++                             uint32_t k, uint32_t shards, void* stream);
++
+ void launch_echo_lru_init(GM_ADDR htd, GM_ADDR dth, GM_ADDR lru, GM_ADDR freeSlots,
+                           GM_ADDR avail, GM_ADDR fifo, GM_ADDR fresh, GM_ADDR initMask,
+                           GM_ADDR tiling, uint32_t blockNum, void* stream);
+--- a/csrc/echo/echo_lru_plugin.cpp
++++ b/csrc/echo/echo_lru_plugin.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include <algorithm>
+ #include <cstring>
+ #include <limits>
+@@ -72,6 +73,20 @@
+     cache.valid = true;
+   }
+   return cache.dev;
++}
++
++// A per-worker ablation limit keeps both operations on the same request partition.
++int64_t BookShards(int64_t cores, int64_t rows) {
++  static const int64_t cap = []() -> int64_t {
++    const char* value = std::getenv("KV_ECHO_SHARDS_PER_REQUEST");
++    if (!value) return std::numeric_limits<int64_t>::max();
++    char* end = nullptr;
++    long n = std::strtol(value, &end, 10);
++    TORCH_CHECK(end != value && *end == 0 && n >= 1 && n <= 256,
++                "KV_ECHO_SHARDS_PER_REQUEST must be an integer from 1 to 256");
++    return n;
++  }();
++  return std::min(cap, std::max<int64_t>(1, cores / rows));
+ }
+ 
+ bool DecodeTileShape(int64_t requests, int64_t positions, int64_t topk, int64_t capacity,
+@@ -203,7 +218,7 @@
+               "echo_lru_qli requires ordered tiled decode");
+ }
+ 
+-template<bool FromQli>
++template<bool FromQli, bool Deferred = false>
+ void EchoNpu(const at::Tensor& pos, const at::Tensor& spl, const at::Tensor& resetMask, const at::Tensor& htd, const at::Tensor& dth, const at::Tensor& lru, const at::Tensor& freeSlots, const at::Tensor& avail, const at::Tensor& fifo, const at::Tensor& fresh, const at::Tensor& curSlots, const at::Tensor& missCount, const at::Tensor& missTokens, const at::Tensor& missSlots, const at::Tensor& workspace, int64_t blocks, bool specEnabled) {
+   const c10::OptionalDeviceGuard guard(pos.device());
+   const auto tiling = Check(pos, spl, resetMask, htd, dth, lru, freeSlots, avail, fifo, fresh, curSlots, missCount, missTokens, missSlots, workspace, blocks, specEnabled, true);
+@@ -212,7 +227,7 @@
+   const bool compact = htd.scalar_type() == at::kShort;
+   const bool tiled = DecodeTileShape(tiling.numRequests, tiling.specPositions, tiling.topkDim,
+                                      tiling.topkBufferB, tiling.maxModelLenP1, specEnabled);
+-  const uint32_t shards = tiled ? std::max<int64_t>(1, vectorCores / tiling.numRequests) : 0;
++  const uint32_t shards = tiled ? BookShards(vectorCores, tiling.numRequests) : 0;
+   TORCH_CHECK(!FromQli || tiled, "echo_lru_qli requires ordered tiled decode");
+   at::Tensor tilingDev;
+   if (!tiled) tilingDev = CachedTilingDev(pos, tiling);
+@@ -239,7 +254,15 @@
+                     workspace.data_ptr(), tiled ? nullptr : tilingDev.data_ptr(),
+                     tiling.topkBufferB, tiling.topkDim, tiling.specPositions,
+                     tiling.maxModelLenP1, compact, shards, tiling.numRequests, blocks, FromQli, reinterpret_cast<void*>(stream));
+-    if (shards != 0) return 0;
++    if (shards != 0) {
++      if constexpr (!Deferred) {
++        launch_echo_bookkeeping(lru.data_ptr(), freeSlots.data_ptr(), avail.data_ptr(), fifo.data_ptr(),
++                                fresh.data_ptr(), missSlots.data_ptr(), workspace.data_ptr(), tiling.numRequests,
++                                tiling.specPositions * tiling.topkDim, tiling.topkBufferB, tiling.topkDim,
++                                shards, reinterpret_cast<void*>(stream));
++      }
++      return 0;
++    }
+     // [v2.9→v3.2] decode 二连发的第二发: kernel-2 (echo_v2_kernel2, 混合基座
+     //   壳 compress + VF 簿记; 规格 docs/echo_v29_conversion_spec.md §2)。
+     //   **同一 stream 顺序两调 = 保序的唯一依据** (kernel 边界 = GM 可见性,
+@@ -363,6 +386,37 @@
+   };
+   at_npu::native::OpCommand::RunOpApi("EchoLruInit", launch);
+ }
++void CheckBook(const at::Tensor& lru, const at::Tensor& freeSlots, const at::Tensor& avail,
++               const at::Tensor& fifo, const at::Tensor& fresh, const at::Tensor& slots, const at::Tensor& ws) {
++  TORCH_CHECK(lru.dim() == 2 && slots.dim() == 2 && freeSlots.dim() == 2, "invalid Echo bookkeeping ranks");
++  const auto rows = lru.size(0), b = lru.size(1) - ascend_kernel::ECHO_LRU_ROW_PAD, n = slots.size(1);
++  const auto k = freeSlots.size(1) - b;
++  TORCH_CHECK(rows >= 1 && rows <= 32 && k == 2048 && b >= k && b <= 8192
++              && n >= k && n <= 4 * k && n % k == 0
++              && slots.size(0) == rows && freeSlots.size(0) == rows && ws.dim() == 1
++              && ws.numel() >= rows * (2 * n + b + 8), "invalid Echo bookkeeping geometry");
++  TORCH_CHECK(avail.dim() == 1 && avail.numel() == rows && fifo.sizes() == avail.sizes()
++              && fresh.sizes() == avail.sizes() && fresh.scalar_type() == at::kByte
++              && fresh.is_contiguous() && fresh.device() == lru.device(), "invalid Echo counters");
++  for (const auto* tensor : {&lru, &freeSlots, &avail, &fifo, &slots, &ws})
++    TORCH_CHECK(tensor->is_contiguous() && tensor->device() == lru.device()
++                && tensor->scalar_type() == at::kInt, "invalid Echo bookkeeping buffer");
++}
++
++void FinishNpu(const at::Tensor& lru, const at::Tensor& freeSlots, const at::Tensor& avail,
++               const at::Tensor& fifo, const at::Tensor& fresh, const at::Tensor& slots, const at::Tensor& ws) {
++  CheckBook(lru, freeSlots, avail, fifo, fresh, slots, ws);
++  const c10::OptionalDeviceGuard guard(lru.device());
++  const auto rows = lru.size(0), b = lru.size(1) - ascend_kernel::ECHO_LRU_ROW_PAD;
++  const auto shards = BookShards(CachedCoreCount(), rows);
++  auto stream = c10_npu::getCurrentNPUStream().stream(false);
++  at_npu::native::OpCommand::RunOpApi("EchoTiledBookkeeping", [=]() -> int {
++    launch_echo_bookkeeping(lru.data_ptr(), freeSlots.data_ptr(), avail.data_ptr(), fifo.data_ptr(),
++                            fresh.data_ptr(), slots.data_ptr(), ws.data_ptr(), rows, slots.size(1), b,
++                            freeSlots.size(1) - b, shards, reinterpret_cast<void*>(stream));
++    return 0;
++  });
++}
+ }  // namespace
+ 
+ TORCH_LIBRARY_FRAGMENT(sparse_kv_plan_op, m) {
+@@ -374,14 +428,21 @@
+         "Tensor(l!) workspace, int blocks, bool spec_enabled) -> ()";
+   m.def(("echo_lru" + arguments).c_str());
+   m.def(("echo_lru_qli" + arguments).c_str());
++  m.def(("echo_lru_qli_split" + arguments).c_str());
++  m.def("echo_tiled_bookkeeping(Tensor(a!) lru, Tensor(b!) free_slots, Tensor(c!) avail, "
++        "Tensor(d!) fifo, Tensor(e!) fresh, Tensor slots, Tensor workspace) -> ()");
+ }
+ TORCH_LIBRARY_IMPL(sparse_kv_plan_op, Meta, m) {
+   m.impl("echo_lru", EchoMeta<false>);
+   m.impl("echo_lru_qli", EchoMeta<true>);
++  m.impl("echo_lru_qli_split", EchoMeta<true>);
++  m.impl("echo_tiled_bookkeeping", CheckBook);
+ }
+ TORCH_LIBRARY_IMPL(sparse_kv_plan_op, PrivateUse1, m) {
+   m.impl("echo_lru", EchoNpu<false>);
+   m.impl("echo_lru_qli", EchoNpu<true>);
++  m.impl("echo_lru_qli_split", EchoNpu<true, true>);
++  m.impl("echo_tiled_bookkeeping", FinishNpu);
+ }
+ 
+ // [v2.6-P1] init 算子独立 FRAGMENT 块 (先例 = 同 .so simt 侧 sparse_kv_plan 的

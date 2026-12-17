@@ -1,0 +1,61 @@
+--- a/csrc/echo/echo_lru_decode_tiles.h
++++ b/csrc/echo/echo_lru_decode_tiles.h
+@@ -45,7 +45,7 @@
+     auto* oldOrder = hit + capacity + 8;
+     auto* sums = oldOrder + capacity;
+     const uint32_t classificationWords = 2 * capacity + 72;
+-    auto* victims = hit + (3 * n > classificationWords ? 3 * n : classificationWords);
++    auto* orderAndVictims = hit + (3 * n > classificationWords ? 3 * n : classificationWords);
+     // Reuse the classification area after the block-wide barrier below.
+     auto* outCurrent = hit;
+     auto* outTokens = hit + n;
+@@ -107,12 +107,11 @@
+         uint32_t mask = asc_ballot(kept);
+         uint32_t preceding = __popc(mask & (throughLane >> 1));
+         if (kept) {
+-            book[survivors + hitsBefore + preceding] = slot;
++            orderAndVictims[survivors + hitsBefore + preceding] = slot;
+         } else if (i < occupied) {
+             uint32_t candRank = i - hitsBefore - preceding;
+             if (candRank < evict) {
+-                victims[candRank] = slot;
+-                book[occupied - evict + candRank] = slot;
++                orderAndVictims[occupied - evict + candRank] = slot;
+                 if (!compact) {
+                     const int32_t oldToken = dth[slot];
+                     if (oldToken > 0 && static_cast<uint32_t>(oldToken) < cols)
+@@ -120,7 +119,7 @@
+                 }
+                 if (available + candRank < anchor) dth[slot] = ECHO_WS_I32_MAX;
+             } else {
+-                book[candRank - evict] = slot;
++                orderAndVictims[candRank - evict] = slot;
+             }
+         }
+         hitsBefore += __popc(mask);
+@@ -153,7 +152,7 @@
+             if (rank < admissions) {
+                 uint32_t idx = anchor + rank;
+                 slot = reset ? (int32_t)(capacity - idx)
+-                             : (idx < available ? freeSlots[idx] : victims[idx - available]);
++                             : (idx < available ? freeSlots[idx] : orderAndVictims[occupied - evict + idx - available]);
+                 if (head) {
+                     if (compact) reinterpret_cast<__gm__ int16_t*>(htdBase)[tok] = static_cast<int16_t>(slot);
+                     else htd[tok] = slot;
+@@ -235,6 +234,16 @@
+     AscendC::DataCopy(output, records[3 * n], n);
+     output.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(slots) + row * n);
+     AscendC::DataCopy(output, records[4 * n], n);
++    // The public results and the deferred LRU permutation use contiguous writes.
++    // Reuse the victim scratch and transfer only the occupied prefix.
++    const uint32_t used = resetRow ? 0 : b - reinterpret_cast<__gm__ int32_t*>(avail)[row];
++    if (used) {
++        const uint32_t scratch = 3 * n > 2 * b + 72 ? 3 * n : 2 * b + 72;
++        output.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(packed) +
++                               2 * n * AscendC::GetBlockNum() + row * (b + 8));
++        AscendC::DataCopyExtParams cp{1, used * 4u, 0, 0, 0};
++        AscendC::DataCopyPad(output, records[2 * n + scratch], cp);
++    }
+ }
+ 
+ extern "C" __global__ __aicore__ void echo_lru_prepare(
