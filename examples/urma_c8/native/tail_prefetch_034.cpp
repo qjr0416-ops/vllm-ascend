@@ -1,5 +1,6 @@
 // CPU gather pool adapted from jingruqiu/npu_cpu_load, ordered-first-pack/adapted.cpp.
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -195,6 +196,10 @@ static std::vector<int> affinity() {
 }
 
 class SendQueue {
+    // Keep the sender awake between IndexShare groups during decode.
+    // The mutex still owns the FIFO and the shutdown predicate.
+    const bool hot = option("KV_URMA_HOT_SEND","0") == "1";
+    std::atomic<bool> available{false};
     std::mutex mutex;
     std::condition_variable wake;
     std::deque<PacketSender*> pending;
@@ -204,14 +209,26 @@ public:
     void start(int core) {
         worker=std::thread([this,core]{
             pin_current_thread(core);
+            using Clock = std::chrono::steady_clock;
+            auto until = Clock::time_point::min();
             for (;;) {
+                while (hot && !available.load(std::memory_order_acquire)
+                       && Clock::now() < until) {
+                    for (int i=0; i<128 && !available.load(std::memory_order_relaxed); ++i) {
+#if defined(__aarch64__)
+                        asm volatile("yield");
+#endif
+                    }
+                }
                 std::unique_lock<std::mutex> lock(mutex);
                 wake.wait(lock,[&]{return done || !pending.empty();});
                 if (pending.empty()) return;
                 auto* box=pending.front();
                 pending.pop_front();
+                if (hot && pending.empty()) available.store(false, std::memory_order_release);
                 lock.unlock();
                 box->send();
+                if (hot) until = Clock::now() + std::chrono::milliseconds(5);
             }
         });
     }
@@ -220,6 +237,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex);
             pending.push_back(box);
+            if (hot) available.store(true, std::memory_order_release);
         }
         wake.notify_one();
     }
@@ -228,6 +246,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex);
             done=true;
+            if (hot) available.store(true, std::memory_order_release);
         }
         wake.notify_one();
         worker.join();

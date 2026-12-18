@@ -10,12 +10,23 @@ def expand(spec):
 
 
 def rank_masks():
-    devices = os.environ["ASCEND_RT_VISIBLE_DEVICES"].split(",")
+    visible = os.getenv("ASCEND_RT_VISIBLE_DEVICES")
+    if visible:
+        devices = visible.split(",")
+    elif os.getenv("NPU_POOL_LEASE"):
+        # Mount-isolated containers expose only leased device nodes.
+        devices = sorted((p.name[7:] for p in Path("/dev").glob("davinci[0-9]*")
+                          if p.name[7:].isdigit() and p.is_char_device()), key=int)
+    else:
+        raise RuntimeError("Missing NPU lease or visible devices")
     if len(devices) != 4:
-        raise RuntimeError("Expected four leased cards")
+        raise RuntimeError(f"Expected four leased cards, found {devices}")
     topo = subprocess.check_output(["npu-smi","info","-t","topo"],text=True)
     nodes = {line.split()[0]:line.split()[-1] for line in topo.splitlines()
              if line.strip().startswith("NPU") and line.split()[0][3:].isdigit()}
+    # In a mount namespace npu-smi can renumber the physical nodes to 0..3.
+    if not visible and set(nodes) == {f"NPU{i}" for i in range(len(devices))}:
+        devices = list(map(str, range(len(devices))))
     allowed = os.sched_getaffinity(0)
     # Allocate in rounds so a third or fourth rank on one NUMA node
     # still gets its own physical cores for the six pipeline threads.
