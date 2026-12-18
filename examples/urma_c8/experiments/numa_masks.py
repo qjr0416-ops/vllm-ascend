@@ -19,8 +19,9 @@ def rank_masks():
                           if p.name[7:].isdigit() and p.is_char_device()), key=int)
     else:
         raise RuntimeError("Missing NPU lease or visible devices")
-    if len(devices) != 4:
-        raise RuntimeError(f"Expected four leased cards, found {devices}")
+    size = int(os.getenv("KV_DP_SIZE", "4"))
+    if size not in (4, 8) or len(devices) != size:
+        raise RuntimeError(f"Expected {size} leased cards, found {devices}")
     topo = subprocess.check_output(["npu-smi","info","-t","topo"],text=True)
     nodes = {line.split()[0]:line.split()[-1] for line in topo.splitlines()
              if line.strip().startswith("NPU") and line.split()[0][3:].isdigit()}

@@ -32,7 +32,7 @@ class RecentDecodeWorker(NPUWorker):
             from vllm_ascend.ops.fused_moe.moe_comm_method import FusedMC2CommImpl
             assert vllm_config.cache_config.cache_dtype=="fp8"
             assert vllm_config.parallel_config.enable_expert_parallel
-            assert vllm_config.parallel_config.data_parallel_size==4
+            assert vllm_config.parallel_config.data_parallel_size==int(os.getenv("KV_DP_SIZE","4"))
             evidence["hisparse"]=True
             original=FusedMC2CommImpl._apply_cann_mega_moe
             def checked(self,*args,**kwargs):

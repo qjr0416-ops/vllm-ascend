@@ -2,10 +2,12 @@ import os
 import json
 import time
 from pathlib import Path
+dp=int(os.getenv("KV_DP_SIZE","4"))
+assert dp in (4,8) and int(os.environ["WORLD_SIZE"])==dp
 # Apply the rank mask before loading torch and its helper pools.
 if masks := os.getenv("KV_RANK_CPUS"):
     groups=[set(map(int,part.split(","))) for part in masks.split(";")]
-    assert len(groups)==4 and len(set.union(*groups))==sum(map(len,groups))
+    assert len(groups)==dp and len(set.union(*groups))==sum(map(len,groups))
     mask=groups[int(os.environ["LOCAL_RANK"])]
     assert mask and mask <= os.sched_getaffinity(0)
     os.sched_setaffinity(0,mask)
@@ -59,7 +61,7 @@ out.mkdir(parents=True, exist_ok=True)
 import sys
 drafts = 0 if "--no-mtp" in sys.argv else 3
 llm=LLM(model=str(root/"model"), worker_cls="integration.worker034.RecentDecodeWorker",
-    distributed_executor_backend="external_launcher", data_parallel_size=4,
+    distributed_executor_backend="external_launcher", data_parallel_size=dp,
     tensor_parallel_size=1, enable_expert_parallel=True, quantization="ascend",
     speculative_config={"method":"mtp","num_speculative_tokens":drafts} if drafts else None,
     attention_config={"indexer_kv_dtype":"fp8","hisparse_config":{"eager_host_mirror":True,
@@ -72,7 +74,9 @@ llm=LLM(model=str(root/"model"), worker_cls="integration.worker034.RecentDecodeW
     **({"kv_cache_dtype":"fp8","dtype":"bfloat16"} if c8 else {}),seed=0)
 engine=llm.llm_engine
 prompt=np.load(root/"data/prompt_swe_200k.npy").tolist()
-suffix=np.load(root/"data/swe_suffixes_32x16.npy").tolist()
+suffix=np.load(root/"data"/os.getenv("KV_SUFFIX_FILE","swe_suffixes_32x16.npy")).tolist()
+if dp==8 and len(suffix)<dp*batch:
+    raise ValueError("Provide at least DP x batch independent suffixes via KV_SUFFIX_FILE")
 assert len(prompt)==200000
 if c8:
     prompt=prompt[:128000]
@@ -81,7 +85,7 @@ if c8:
     print("C8_INPUT",len(prompt),batch,flush=True)
 params=SamplingParams(max_tokens=512,ignore_eos=True,temperature=0,detokenize=False)
 for i in range(batch):
-    engine.add_request(f"r{rank}-{i}",TokensPrompt(prompt_token_ids=prompt[:-16]+suffix[rank*8+i]),params)
+    engine.add_request(f"r{rank}-{i}",TokensPrompt(prompt_token_ids=prompt[:-16]+suffix[rank*(8 if dp==4 else batch)+i]),params)
 group=get_world_group().cpu_group
 while True:
     results=engine.step()
@@ -119,7 +123,7 @@ torch.npu.synchronize()
 elapsed=(time.perf_counter_ns()-start)/1e6
 (out/"output.json").write_text(json.dumps({r.request_id:list(r.outputs[0].token_ids) for r in results}))
 tokens=sum(row[1] for row in samples)
-report=dict(drafts=drafts,layers=json.loads((root/"model/config.json").read_text())["num_hidden_layers"],batch=batch,pack=pack,mode=mode,rank=rank,elapsed_ms=elapsed,tokens=tokens,
+report=dict(dp=dp,drafts=drafts,layers=json.loads((root/"model/config.json").read_text())["num_hidden_layers"],batch=batch,pack=pack,mode=mode,rank=rank,elapsed_ms=elapsed,tokens=tokens,
             tpot_ms=elapsed*batch/tokens,steps=samples,cpus=sorted(os.sched_getaffinity(0)))
 (out/"timing.json").write_text(json.dumps(report))
 print("TIMING",rank,mode,elapsed,tokens,report["tpot_ms"],flush=True)

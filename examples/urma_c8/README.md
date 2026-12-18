@@ -1,3 +1,21 @@
+# A5 八卡全模型验证
+
+基于四卡实测提交 `63e37c9`。八卡入口尚待上机验证。目标是检查完整模型对 MTP3 每步产出和 TPOT 的影响。默认仍为四卡，设置 `KV_DP_SIZE=8` 启用单机 DP8、EP8、TP1。
+
+1. 按下方四卡说明编译本分支、安装自定义算子并给 vLLM 0.35.0 打补丁。四卡环境使用 CANN 9.3.0.P253。请检查 `run-profile.sh` 中的外部依赖路径，尤其是 `URMA_RUNTIME_ROOT`、`KV_ORDERED_QLI_ROOT` 和 `bf-s2`。仓库不包含权重、测试数据和上述外部运行环境。
+2. 将 `TEST_DIR/model` 指向原始 GLM-5.2 W4A4C8 MXFP4 权重，确认配置为 78 层且含一个 MTP 预测层。不要使用 bench34 的截断权重。检查每卡 24 GiB KV 预算和每进程 32 GiB 主机池能否容纳全模型和输入。八卡可用显存仍需现场确认。
+3. 按目标机器规则取得八卡租约并加载 CANN 和自定义算子环境。在 `examples/urma_c8` 中运行以下命令，替换数据路径。NUMA 绑定根据拓扑生成，每个 rank 至少需要 6 个独立物理核。核对日志中每组 CPU 与 NPU 的亲和性。
+
+```bash
+export TEST_DIR=/path/to/full-model-bench
+export KV_DP_SIZE=8 KV_URMA_HOT_SEND=1 RUN_PREFIX=full78-dp8-b
+export OMP_NUM_THREADS=1 HCCL_BUFFSIZE=200 TOKENIZERS_PARALLELISM=false
+export VLLM_ENABLE_V1_MULTIPROCESSING=0 VLLM_WORKER_MULTIPROC_METHOD=spawn
+bash c8-sweep.sh 1 && python3 experiments/compare_c8.py full78-dp8-b1
+```
+
+先测 local batch=1，输入 128000 token。查看 8 个 rank 的 timing.json，确认 layers=78、drafts=3、dp=8。60 步计时内每请求每步产出为 CSV 的 tokens / 480，和精确草稿接受率有区别。另采 3 步 profiling，19 组共有 1368 次 tail 观测，ready 为无需等待的次数。重跑请换 RUN_PREFIX。八卡 local batch=8 需用 KV_SUFFIX_FILE 指定 data 下至少 64 行、每行 16 token 的后缀文件。若要验证减层影响，建议在相同八卡配置上另跑 34 层对照。
+
 # A5 URMA C8 四卡实验
 
 基线 4ebf2a7f，使用 Dockerfile.a5 和 requirements.txt 的环境，给 vLLM v0.35.0 应用 integration/patches/vllm035-hot-admission.patch。框架改动已集成。运行 bash vendor/echo/build.sh 和 bash native/build_urma034.sh。
