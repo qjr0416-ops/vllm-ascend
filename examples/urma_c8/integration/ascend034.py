@@ -137,8 +137,8 @@ class RecentHiSparseImpl(AscendHiSparseImpl):
         hot = bank.history if bank is not None else rt.hot.cache
         hot_table = bank.pages[:b] if bank is not None else rt.hot_block_table[:b]
         if rt.is_group_leader:
-            group.tail_prefetch.submit(cache, plan, b, block)
             desc = history_rows(plan, b, pages, hot_table, block, host_blocks, hot.size(0))
+            group.tail_prefetch.submit(cache, plan, b, block, desc)
             rt.cache_ops.hisparse_gather_compact(rt.host_cache, hot, desc.host_rows, desc.hot_rows, desc.counts)
         else:
             group.tail_prefetch.wait(rt)

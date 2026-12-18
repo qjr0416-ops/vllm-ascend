@@ -123,19 +123,38 @@ struct PacketSender {
         auto* words = reinterpret_cast<uint64_t*>(packet);
         words[0] = n;
 
-        pool.run([&](int tid) {
-            for (size_t r = tid; r < batch; r += kGatherThreads)
-                for (int j = 0; j < counts[r]; ++j) {
-                    size_t i = r*width+j, k = offsets[r]+j;
-                    if (src[i]<0 || size_t(src[i])>=host_rows || dst[i]<0 ||
-                        size_t(dst[i])/page>=hot_pages) std::abort();
-                    size_t off = header + k*row_bytes;
+        // Split by live rows, including when every miss belongs to one request.
+        // Tiny packets stay on the poller to avoid worker handoff latency.
+        const int active = int(std::min<size_t>(kGatherThreads, 1 + n / 32));
+        const bool dense = stride == page * row_bytes;
+        auto copy_range = [&](int tid) {
+            const size_t begin = n * tid / active;
+            const size_t end = n * (tid + 1) / active;
+            for (size_t r = 0; r < batch && offsets[r] < end; ++r) {
+                const size_t stop_at = std::min(end, offsets[r+1]);
+                for (size_t k = std::max(begin, offsets[r]); k < stop_at; ++k) {
+                    const size_t i = r*width + k-offsets[r];
+                    if (k+6 < stop_at && size_t(src[i+6]) < host_rows) {
+                        const auto* next_row = history + size_t(src[i+6])*row_bytes;
+                        __builtin_prefetch(next_row, 0, 1);
+                        __builtin_prefetch(next_row+256, 0, 1);
+                        __builtin_prefetch(next_row+512, 0, 1);
+                    }
+                    const size_t from = size_t(src[i]), to = size_t(dst[i]);
+                    if (from >= host_rows || to >= hot_pages*page) std::abort();
+                    const size_t off = header + k*row_bytes;
                     words[1+3*k] = off;
-                    words[2+3*k] = (size_t(dst[i])/page)*stride + (size_t(dst[i])%page)*row_bytes;
+                    words[2+3*k] = dense ? to*row_bytes : (to/page)*stride + (to%page)*row_bytes;
                     words[3+3*k] = row_bytes;
-                    std::memcpy(packet+off,history+size_t(src[i])*row_bytes,row_bytes);
+                    if (row_bytes == 656)
+                        std::memcpy(packet+off,history+from*656,656);
+                    else
+                        std::memcpy(packet+off,history+from*1152,1152);
                 }
-        });
+            }
+        };
+        if (active == 1) copy_range(0);
+        else pool.run(copy_range, active);
         bytes = header+n*row_bytes;
         mstxRangeEnd(mark);
     }

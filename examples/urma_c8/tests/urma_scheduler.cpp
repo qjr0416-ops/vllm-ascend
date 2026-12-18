@@ -54,4 +54,6 @@ void check(size_t bytes) {
     assert(!scheduler);
 }
 
+#ifndef GATHER_RANGE_TEST
 int main() { check(656); check(1152); }
+#endif

@@ -14,7 +14,7 @@ OBSERVATIONS = []
 
 
 class Mailbox:
-    def __init__(self, rt, tensors, tail, capacity):
+    def __init__(self, rt, tensors, tail, capacity, owner=None):
         host, hot = rt.host_cache, rt.urma_bank.history if hasattr(rt, 'urma_bank') else rt.hot.cache
         row, page, _, stride = _cache_layout(host, hot)
         if row not in (656,1152):
@@ -31,7 +31,10 @@ class Mailbox:
         batch,width = capacity,tensors[0].size(1)
         self.mapped = os.getenv("KV_MAPPED_DESC") == "1"
         self.capacity,self.width = batch,width
-        if self.mapped:
+        self.owner = owner
+        if owner is not None:
+            self.copies = owner.copies
+        elif self.mapped:
             assert all(t.dtype == torch.int32 and t.is_contiguous() for t in tensors)
             span = batch*width
             self.buffer = torch.zeros(2*span+batch,dtype=torch.int32)
@@ -50,10 +53,13 @@ class Mailbox:
         self.one = torch.ones(1,dtype=torch.int64,pin_memory=True)
         self.flag = torch.zeros(1,dtype=torch.int64,device=hot.device)
         self.obs = torch.zeros(64,dtype=torch.int32,device=hot.device)
-        self.signal = torch.zeros(8,dtype=torch.int64)
-        self.device_signal = P()
-        rc = self.ops.host_register_mapped(self.signal.data_ptr(),64,C.byref(self.device_signal))
-        if rc: raise RuntimeError(f"Host mapping rc={rc}")
+        if owner is None:
+            self.signal = torch.zeros(8,dtype=torch.int64)
+            self.device_signal = P()
+            rc = self.ops.host_register_mapped(self.signal.data_ptr(),64,C.byref(self.device_signal))
+            if rc: raise RuntimeError(f"Host mapping rc={rc}")
+        else:
+            self.signal = owner.signal
         self.hot = hot
         self.host = host
         self.handle = self.cpu.start_urma_sender(self.signal.data_ptr(),*(x.data_ptr() for x in self.copies),
@@ -64,6 +70,7 @@ class Mailbox:
 
     def close(self):
         self.cpu.stop_urma_sender(self.handle)
+        if self.owner is not None: return
         self.ops.host_unregister_mapped(self.signal.data_ptr())
         if self.mapped: self.ops.host_unregister_mapped(self.buffer.data_ptr())
 
@@ -91,23 +98,51 @@ class CpuTailPrefetch:
         self.mailboxes = {}
         self.pending = {}
 
-    def submit(self,cache,plan,batch,block):
+    def submit(self, cache, plan, batch, block, leader_desc):
+        # Core binds all members to the same source table. Only DirectC8
+        # banks have identical destination page numbering across layers.
+        leader = cache.runtime
+        leader_bank = getattr(leader, "urma_bank", None)
+        shared_source = getattr(cache, "host_block_table", None)
+        if shared_source is None:
+            shared_source = cache.source_block_table
+        owner = None
+        publish = []
         for member in cache.index_group_caches:
             rt = member.runtime
-            if rt.is_group_leader: continue
+            if rt.is_group_leader:
+                continue
             bank = getattr(rt, "urma_bank", None)
-            host, hot = rt.host_cache, bank.history if bank is not None else rt.hot.cache
-            table = bank.pages if bank is not None else rt.hot_block_table
-            source = member.host_block_table if hasattr(member, "host_block_table") else member.source_block_table
-            desc = history_rows(plan,batch,source[:batch],table[:batch],
-                                block,host.size(0)//block,hot.size(0))
-            tensors = desc.host_rows,desc.hot_rows,desc.counts
+            source = getattr(member, "host_block_table", None)
+            if source is None:
+                source = member.source_block_table
+            shared = (leader_bank is not None and bank is not None
+                      and source is shared_source and bank.history.shape == leader_bank.history.shape
+                      and rt.host_cache.shape == leader.host_cache.shape)
+            if shared:
+                desc = leader_desc
+            else:
+                hot = bank.history if bank is not None else rt.hot.cache
+                table = bank.pages if bank is not None else rt.hot_block_table
+                desc = history_rows(plan, batch, source[:batch], table[:batch],
+                                    block, rt.host_cache.size(0)//block, hot.size(0))
+            tensors = desc.host_rows, desc.hot_rows, desc.counts
             key = id(rt)
+            parent = owner if shared else None
             if key not in self.mailboxes:
-                self.mailboxes[key] = Mailbox(rt,tensors,len(self.pending),plan.batch)
+                self.mailboxes[key] = Mailbox(rt, tensors, len(self.pending), plan.batch, parent)
             box = self.mailboxes[key]
+            if box.owner is not parent:
+                raise RuntimeError("IndexShare mailbox layout changed")
+            if parent is None:
+                publish.append((box, tensors))
+                if shared:
+                    owner = box
+            self.pending[key] = box
+        # Register every reader before advancing the common sequence.
+        # Each tail retains its own packet, staging allocation and ready flag.
+        for box, tensors in publish:
             box.publish(tensors)
-            self.pending[id(rt)] = box
 
     def wait(self,runtime):
         self.pending.pop(id(runtime)).scatter()
